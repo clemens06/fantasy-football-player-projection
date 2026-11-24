@@ -18,17 +18,21 @@ from sklearn.preprocessing import StandardScaler
 # 1. LOAD DATA
 # ============================================================
 
-df_2018 = pd.read_csv("data/raw/stats_player_week_2018.csv",low_memory=False)
-df_2019 = pd.read_csv("data/raw/stats_player_week_2019.csv",low_memory=False)
-df_2020 = pd.read_csv("data/raw/stats_player_week_2020.csv",low_memory=False)
-df_2021 = pd.read_csv("data/raw/stats_player_week_2021.csv",low_memory=False)
-df_2022 = pd.read_csv("data/raw/stats_player_week_2022.csv",low_memory=False)
-df_2023 = pd.read_csv("data/raw/stats_player_week_2023.csv",low_memory=False)
-df_2024 = pd.read_csv("data/raw/stats_player_week_2024.csv",low_memory=False)
-players_df = pd.read_csv("data/raw/players.csv",low_memory=False)
+from pathlib import Path
+
+DATA_DIR = Path(__file__).parent / "data" / "raw"
+FIRST_SEASON = 1999
+LAST_SEASON = 2025      # last season of data on disk
+HOLDOUT_SEASON = 2025   # final test season: never used for training, tuning, or feature decisions
+
+frames = [
+    pd.read_csv(DATA_DIR / f"stats_player_week_{year}.csv", low_memory=False)
+    for year in range(FIRST_SEASON, LAST_SEASON + 1)
+]
+players_df = pd.read_csv(DATA_DIR / "players.csv", low_memory=False)
 
 # Combine NFL data
-nfl_df = pd.concat([df_2018, df_2019, df_2020, df_2021, df_2022, df_2023, df_2024],ignore_index=True)
+nfl_df = pd.concat(frames, ignore_index=True)
 
 # Only regular season
 nfl_df = nfl_df[nfl_df["season_type"] == "REG"].copy()
@@ -384,6 +388,8 @@ qb_features = [
     "prev_2yr_avg",
     "fantasy_points_change",
     "breakout_flag",
+    "age_curve",
+    "post_peak_decline",
 ]
 # Missing values cleaning
 position_dfs = {"WR": wr_model_df, "RB": rb_model_df, "TE": te_model_df, "QB": qb_model_df}
@@ -514,6 +520,9 @@ for pos_name, pos_df in position_dfs.items():
 
 position_dfs = {"WR": wr_model_df,"RB": rb_model_df,"TE": te_model_df,"QB": qb_model_df}
 
+holdout_dfs = {pos: df[df["next_season"] == HOLDOUT_SEASON].copy() for pos, df in position_dfs.items()}
+position_dfs = {pos: df[df["next_season"] < HOLDOUT_SEASON].copy() for pos, df in position_dfs.items()}
+
 def apply_train_only_breakout(train_df, test_df, std_multiplier=breakout_std_multiplier):
     """Recompute breakout_flag using a threshold learned from training rows only."""
     train_df = train_df.copy()
@@ -531,7 +540,7 @@ def apply_train_only_breakout(train_df, test_df, std_multiplier=breakout_std_mul
 validation_results = []
 tuning_results = []
 
-for prediction_season in [2020, 2021, 2022, 2023, 2024]:
+for prediction_season in range(2005, HOLDOUT_SEASON):
     for pos_name, pos_df in position_dfs.items():
         train_df = pos_df[pos_df["next_season"] < prediction_season].sort_values("next_season").copy()
         test_df = pos_df[pos_df["next_season"] == prediction_season].copy()
@@ -1054,3 +1063,44 @@ def print_error_table(comparisons_by_position, sort_column, ascending, title):
 print_error_table(comparisons, "error", ascending=False, title="BIGGEST OVERPREDICTIONS")
 print_error_table(comparisons, "error", ascending=True, title="BIGGEST UNDERPREDICTIONS")
 print_error_table(comparisons, "absolute_error", ascending=False, title="LARGEST ABSOLUTE ERRORS")
+
+# ============================================================
+# 17. FINAL HOLDOUT TEST (run once; do not tune against this)
+# ============================================================
+
+print()
+print("=" * 60)
+print(f"HOLDOUT TEST: {HOLDOUT_SEASON}")
+print("=" * 60)
+
+holdout_rows = []
+
+for pos_name, pos_df in position_dfs.items():
+    feats = pos_feature_map[pos_name]
+    train_df = pos_df.sort_values("next_season")
+    test_df = holdout_dfs[pos_name]
+    train_df, test_df = apply_train_only_breakout(train_df, test_df)
+
+    xgb_model = XGBRegressor(
+        n_estimators=100, subsample=0.8, random_state=42, **best_final_params[pos_name]
+    )
+    xgb_model.fit(train_df[feats], train_df["next_fantasy_points"])
+    linear_model = LinearRegression()
+    linear_model.fit(train_df[feats], train_df["next_fantasy_points"])
+
+    y_test = test_df["next_fantasy_points"]
+    xgb_pred = xgb_model.predict(test_df[feats])
+    linear_pred = linear_model.predict(test_df[feats])
+    ensemble_pred = (xgb_pred + linear_pred) / 2
+
+    holdout_rows.append({
+        "position": pos_name,
+        "n_players": len(test_df),
+        "baseline_mae": mean_absolute_error(y_test, test_df["previous_fantasy_points"]),
+        "linear_mae": mean_absolute_error(y_test, linear_pred),
+        "xgboost_mae": mean_absolute_error(y_test, xgb_pred),
+        "ensemble_mae": mean_absolute_error(y_test, ensemble_pred),
+    })
+
+holdout_df = pd.DataFrame(holdout_rows)
+print(holdout_df.round(2).to_string(index=False))
