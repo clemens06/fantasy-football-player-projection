@@ -174,11 +174,6 @@ rb_season = rb_season.rename(columns={"display_name": "player_name"})
 te_season = te_season.rename(columns={"display_name": "player_name"})
 qb_season = qb_season.rename(columns={"display_name": "player_name"})
 
-# Calculate age at end of season
-for df in [wr_season, rb_season, te_season, qb_season]:
-    df["season_end"] = pd.to_datetime(df["season"].astype(str) + "-12-31")
-    df["age"] = (df["season_end"] - df["birth_date"]).dt.days / 365.25
-
 age_curve_params = {
     "RB": {"peak_age": 25.5, "width": 3.0},
     "WR": {"peak_age": 27.0, "width": 4.0},
@@ -210,14 +205,10 @@ def prepare_age_features(df, position):
     return df
 
 
-def add_age_features(df, position):
-    return prepare_age_features(df, position)
-
-
-wr_season = add_age_features(wr_season, "WR")
-rb_season = add_age_features(rb_season, "RB")
-te_season = add_age_features(te_season, "TE")
-qb_season = add_age_features(qb_season, "QB")
+wr_season = prepare_age_features(wr_season, "WR")
+rb_season = prepare_age_features(rb_season, "RB")
+te_season = prepare_age_features(te_season, "TE")
+qb_season = prepare_age_features(qb_season, "QB")
 
 
 def add_breakout_features(df, breakout_threshold=None, std_multiplier=1.5):
@@ -351,6 +342,8 @@ wr_features = [
     "prev_2yr_avg",
     "fantasy_points_change",
     "breakout_flag",
+    "age_curve",
+    "post_peak_decline",
 ]
 
 rb_features = [
@@ -363,6 +356,8 @@ rb_features = [
     "prev_2yr_avg",
     "fantasy_points_change",
     "breakout_flag",
+    "age_curve",
+    "post_peak_decline",
 ]
 
 te_features = [
@@ -375,6 +370,8 @@ te_features = [
     "prev_2yr_avg",
     "fantasy_points_change",
     "breakout_flag",
+    "age_curve",
+    "post_peak_decline",
 ]
 
 qb_features = [
@@ -425,34 +422,7 @@ for pos_name, df in position_dfs.items():
 
     for col in ratio_columns:
         if col in df.columns:
-            df[col] = df[col].replace([np.inf, -np.inf], np.nan)
-            df[col] = df[col].fillna(0)
-    
-    # Fill ratio features with 0
-    ratio_columns = [
-        "targets_per_game",
-        "receptions_per_game",
-        "receiving_yards_per_game",
-        "catch_rate",
-        "yards_per_target",
-        "yards_per_reception",
-        "fantasy_points_per_game",
-        "rushing_yards_per_game",
-        "rushing_tds_per_game",
-        "carries_per_game",
-        "target_share",
-        "passing_attempts_per_game",
-        "passing_completions_per_game",
-        "passing_yards_per_game",
-        "passing_tds_per_game",
-        "passing_interceptions_per_game",
-        "sacks_per_game"
-    ]
-    
-    for col in ratio_columns:
-        if col in df.columns:
-            df[col] = df[col].replace([np.inf, -np.inf], np.nan)
-            df[col] = df[col].fillna(0)
+            df[col] = df[col].replace([np.inf, -np.inf], np.nan).fillna(0)
 
 
 # ============================================================
@@ -544,16 +514,32 @@ for pos_name, pos_df in position_dfs.items():
 
 position_dfs = {"WR": wr_model_df,"RB": rb_model_df,"TE": te_model_df,"QB": qb_model_df}
 
+def apply_train_only_breakout(train_df, test_df, std_multiplier=breakout_std_multiplier):
+    """Recompute breakout_flag using a threshold learned from training rows only."""
+    train_df = train_df.copy()
+    test_df = test_df.copy()
+
+    # Only rows with a real prior average count toward the std (the rest were filled with 0)
+    has_history = train_df["prev_2yr_avg"] > 0
+    threshold = std_multiplier * train_df.loc[has_history, "fantasy_points_change"].std()
+
+    train_df["breakout_flag"] = (train_df["fantasy_points_change"] > threshold).astype(int)
+    test_df["breakout_flag"] = (test_df["fantasy_points_change"] > threshold).astype(int)
+    return train_df, test_df
+
+
 validation_results = []
 tuning_results = []
 
 for prediction_season in [2020, 2021, 2022, 2023, 2024]:
     for pos_name, pos_df in position_dfs.items():
-        train_df = pos_df[pos_df["next_season"] < prediction_season].copy()
+        train_df = pos_df[pos_df["next_season"] < prediction_season].sort_values("next_season").copy()
         test_df = pos_df[pos_df["next_season"] == prediction_season].copy()
 
         if train_df.empty or test_df.empty:
             continue
+
+        train_df, test_df = apply_train_only_breakout(train_df, test_df)
 
         X_train = train_df[pos_feature_map[pos_name]]
         y_train = train_df["next_fantasy_points"]
@@ -802,11 +788,8 @@ print("=" * 60)
 print("MODEL SUMMARY")
 print("=" * 60)
 
-print(f"Training rows: {len(wr_model_df)}")
-print(f"Training rows: {len(rb_model_df)}")
-print(f"Training rows: {len(te_model_df)}")
-print(f"Training rows: {len(qb_model_df)}")
-print(f"Features: {len(pos_feature_map[pos_name])}")
+for pos_name, df in position_dfs.items():
+    print(f"{pos_name}: {len(df)} training rows, {len(pos_feature_map[pos_name])} features")
 
 summary_df = pd.DataFrame(validation_results)
 
@@ -1012,8 +995,9 @@ print(
 # ============================================================
 
 def evaluate_position_for_season(pos_name, model_df, feature_columns, xgb_params, prediction_season):
-    train_df = model_df[model_df["next_season"] < prediction_season]
+    train_df = model_df[model_df["next_season"] < prediction_season].sort_values("next_season")
     test_df = model_df[model_df["next_season"] == prediction_season]
+    train_df, test_df = apply_train_only_breakout(train_df, test_df)
 
     X_train = train_df[feature_columns]
     y_train = train_df["next_fantasy_points"]
