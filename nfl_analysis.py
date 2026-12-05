@@ -215,7 +215,8 @@ te_season = prepare_age_features(te_season, "TE")
 qb_season = prepare_age_features(qb_season, "QB")
 
 
-def add_breakout_features(df, breakout_threshold=None, std_multiplier=1.5):
+def add_trend_features(df):
+    """Previous two-season average and the change from it (computed per player)."""
     df = df.sort_values(["player_id", "season"]).copy()
 
     df["prev_2yr_avg"] = (
@@ -223,12 +224,7 @@ def add_breakout_features(df, breakout_threshold=None, std_multiplier=1.5):
         .transform(lambda s: s.shift(1).rolling(window=2, min_periods=1).mean())
     )
     df["fantasy_points_change"] = df["fantasy_points_ppr"] - df["prev_2yr_avg"]
-
-    if breakout_threshold is None:
-        breakout_threshold = std_multiplier * df["fantasy_points_change"].dropna().std()
-
-    df["breakout_flag"] = (df["fantasy_points_change"] > breakout_threshold).astype(int)
-    return df, breakout_threshold
+    return df
 
 # ============================================================
 # 5. CREATE FEATURES
@@ -312,23 +308,14 @@ rb_model_df["previous_fantasy_points"] = (rb_model_df["fantasy_points_ppr"])
 te_model_df["previous_fantasy_points"] = (te_model_df["fantasy_points_ppr"])
 qb_model_df["previous_fantasy_points"] = (qb_model_df["fantasy_points_ppr"])
 
-breakout_std_multiplier = 1.5
-breakout_thresholds = {}
-
 model_dfs = {"WR": wr_model_df, "RB": rb_model_df, "TE": te_model_df, "QB": qb_model_df}
 
 for pos_name, df in list(model_dfs.items()):
-    updated_df, threshold = add_breakout_features(df, std_multiplier=breakout_std_multiplier)
-    breakout_thresholds[pos_name] = threshold
-    model_dfs[pos_name] = updated_df
+    model_dfs[pos_name] = add_trend_features(df)
 
 wr_model_df, rb_model_df, te_model_df, qb_model_df = (
     model_dfs["WR"], model_dfs["RB"], model_dfs["TE"], model_dfs["QB"]
 )
-
-print("Breakout thresholds by position:")
-for pos_name, threshold in breakout_thresholds.items():
-    print(f"  {pos_name}: {round(threshold, 2)} PPR points")
 
 # ============================================================
 # 7. DEFINE FEATURES
@@ -336,7 +323,7 @@ for pos_name, threshold in breakout_thresholds.items():
 
 # Final pruning pass: keep one representative volume metric per cluster and avoid
 # carrying overlapping receiving/volume variables together. Emphasis stays on
-# previous production, per-game production, and trend/breakout behavior.
+# previous production, per-game production, availability (games), and trend behavior.
 wr_features = [
     "receiving_yards_per_game",
     "receiving_tds",
@@ -345,7 +332,7 @@ wr_features = [
     "fantasy_points_per_game",
     "prev_2yr_avg",
     "fantasy_points_change",
-    "breakout_flag",
+    "games",
     "age_curve",
     "post_peak_decline",
 ]
@@ -359,7 +346,7 @@ rb_features = [
     "fantasy_points_per_game",
     "prev_2yr_avg",
     "fantasy_points_change",
-    "breakout_flag",
+    "games",
     "age_curve",
     "post_peak_decline",
 ]
@@ -373,7 +360,7 @@ te_features = [
     "fantasy_points_per_game",
     "prev_2yr_avg",
     "fantasy_points_change",
-    "breakout_flag",
+    "games",
     "age_curve",
     "post_peak_decline",
 ]
@@ -387,7 +374,7 @@ qb_features = [
     "fantasy_points_per_game",
     "prev_2yr_avg",
     "fantasy_points_change",
-    "breakout_flag",
+    "games",
     "age_curve",
     "post_peak_decline",
 ]
@@ -411,10 +398,9 @@ for pos_name, df in position_dfs.items():
     df["prime_age_bonus"] = np.where(df["age"].between(prime_low, prime_high), 1, 0)
     df["post_peak_decline"] = np.maximum(df["age"] - peak_age, 0)
 
-    # Fill trend/breakout features with 0 (no prior data)
+    # Fill trend features with 0 (no prior data)
     df["prev_2yr_avg"] = df["prev_2yr_avg"].fillna(0)
     df["fantasy_points_change"] = df["fantasy_points_change"].fillna(0)
-    df["breakout_flag"] = df["breakout_flag"].fillna(0)
 
     # Fill ratio features with 0
     ratio_columns = [
@@ -523,20 +509,6 @@ position_dfs = {"WR": wr_model_df,"RB": rb_model_df,"TE": te_model_df,"QB": qb_m
 holdout_dfs = {pos: df[df["next_season"] == HOLDOUT_SEASON].copy() for pos, df in position_dfs.items()}
 position_dfs = {pos: df[df["next_season"] < HOLDOUT_SEASON].copy() for pos, df in position_dfs.items()}
 
-def apply_train_only_breakout(train_df, test_df, std_multiplier=breakout_std_multiplier):
-    """Recompute breakout_flag using a threshold learned from training rows only."""
-    train_df = train_df.copy()
-    test_df = test_df.copy()
-
-    # Only rows with a real prior average count toward the std (the rest were filled with 0)
-    has_history = train_df["prev_2yr_avg"] > 0
-    threshold = std_multiplier * train_df.loc[has_history, "fantasy_points_change"].std()
-
-    train_df["breakout_flag"] = (train_df["fantasy_points_change"] > threshold).astype(int)
-    test_df["breakout_flag"] = (test_df["fantasy_points_change"] > threshold).astype(int)
-    return train_df, test_df
-
-
 validation_results = []
 tuning_results = []
 
@@ -548,7 +520,6 @@ for prediction_season in range(2005, HOLDOUT_SEASON):
         if train_df.empty or test_df.empty:
             continue
 
-        train_df, test_df = apply_train_only_breakout(train_df, test_df)
 
         X_train = train_df[pos_feature_map[pos_name]]
         y_train = train_df["next_fantasy_points"]
@@ -652,7 +623,7 @@ for prediction_season in range(2005, HOLDOUT_SEASON):
         print("Ridge Regression MAE:",round(ridge_mae, 2))
 
         # Random Forest
-        rf_model = RandomForestRegressor(n_estimators=300,max_depth=8,random_state=42)
+        rf_model = RandomForestRegressor(n_estimators=300,max_depth=8,random_state=42,n_jobs=-1)
         rf_model.fit(X_train,y_train)
         rf_predictions = (rf_model.predict(X_test))
         rf_mae = mean_absolute_error(y_test,rf_predictions)
@@ -662,6 +633,9 @@ for prediction_season in range(2005, HOLDOUT_SEASON):
         ensemble_predictions = (linear_predictions + xgb_predictions) / 2
         ensemble_mae = mean_absolute_error(y_test,ensemble_predictions)
         print("Ensemble MAE:",round(ensemble_mae, 2))
+
+        ens_lin_ridge_mae = mean_absolute_error(y_test, (linear_predictions + ridge_predictions) / 2)
+        ens_three_mae = mean_absolute_error(y_test, (linear_predictions + ridge_predictions + xgb_predictions) / 3)
 
         model_maes = {
             "Linear Regression": linear_mae,
@@ -687,6 +661,8 @@ for prediction_season in range(2005, HOLDOUT_SEASON):
         "random_forest_mae": rf_mae,
         "xgboost_mae": xgb_mae,
         "ensemble_mae": ensemble_mae,
+        "ens_lin_ridge_mae": ens_lin_ridge_mae,
+        "ens_three_mae": ens_three_mae,
         "best_model": best_model_name,
         "best_mae": best_model_mae
         })
@@ -759,6 +735,42 @@ for pos_name, params in best_final_params.items():
     print(f"{pos_name}: {params}")
 
 # ============================================================
+# FINAL MODEL: average of Linear, Ridge, and XGBoost
+# (chosen by the 2005-2024 backtest: best average MAE, and best in the most recent decade)
+# ============================================================
+
+RIDGE_ALPHAS = [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0]
+
+
+def fit_final_ensemble(train_df, feature_columns, xgb_params):
+    train_df = train_df.sort_values("next_season")  # keeps TimeSeriesSplit in time order
+    X = train_df[feature_columns]
+    y = train_df["next_fantasy_points"]
+
+    linear = LinearRegression().fit(X, y)
+    ridge = make_pipeline(
+        StandardScaler(),
+        RidgeCV(
+            alphas=RIDGE_ALPHAS,
+            scoring="neg_mean_absolute_error",
+            cv=TimeSeriesSplit(n_splits=5),
+        ),
+    ).fit(X, y)
+    xgb = XGBRegressor(
+        n_estimators=100, subsample=0.8, random_state=42, **xgb_params
+    ).fit(X, y)
+    return {"linear": linear, "ridge": ridge, "xgb": xgb}
+
+
+def predict_final_ensemble(models, X):
+    return (
+        models["linear"].predict(X)
+        + models["ridge"].predict(X)
+        + models["xgb"].predict(X)
+    ) / 3
+
+
+# ============================================================
 # 10. XGBoost  FEATURE IMPORTANCE
 # ============================================================
 
@@ -818,7 +830,9 @@ model_cols = [
     "baseline_mae",
     "random_forest_mae",
     "xgboost_mae",
-    "ensemble_mae"
+    "ensemble_mae",
+    "ens_lin_ridge_mae",
+    "ens_three_mae",
 ]
 
 # average MAE per model across seasons
@@ -846,34 +860,22 @@ print("=" * 60)
 final_models = {}
 
 for pos_name, pos_df in position_dfs.items():
-    final_model = XGBRegressor(
-        n_estimators=100,
-        max_depth=best_final_params[pos_name]['max_depth'],
-        learning_rate=best_final_params[pos_name]['learning_rate'],
-        reg_lambda=best_final_params[pos_name]['reg_lambda'],
-        subsample=0.8,
-        random_state=42
+    final_models[pos_name] = fit_final_ensemble(
+        pos_df, pos_feature_map[pos_name], best_final_params[pos_name]
     )
 
-    final_model.fit(pos_df[pos_feature_map[pos_name]],pos_df["next_fantasy_points"])
-    final_models[pos_name] = final_model
-
-def create_projection_df(season_df, season, position, feature_columns, breakout_threshold):
+def create_projection_df(season_df, season, position, feature_columns):
     projection_df = season_df.copy()
     projection_df = projection_df.sort_values(["player_id", "season"]).copy()
 
-    projection_df, _ = add_breakout_features(
-        projection_df,
-        breakout_threshold=breakout_threshold,
-        std_multiplier=breakout_std_multiplier,
-    )
+    projection_df = add_trend_features(projection_df)
 
     projection_df = projection_df[projection_df["season"] == season].copy()
     projection_df["previous_fantasy_points"] = projection_df["fantasy_points_ppr"]
 
     projection_df = prepare_age_features(projection_df, position)
 
-    trend_columns = ["prev_2yr_avg", "fantasy_points_change", "breakout_flag"]
+    trend_columns = ["prev_2yr_avg", "fantasy_points_change"]
     projection_df[trend_columns] = (
         projection_df[trend_columns]
         .replace([np.inf, -np.inf], np.nan)
@@ -889,32 +891,32 @@ def create_projection_df(season_df, season, position, feature_columns, breakout_
     return projection_df
 
 
-wr_projection_df = create_projection_df(wr_season, 2024, "WR", pos_feature_map["WR"], breakout_thresholds["WR"])
-rb_projection_df = create_projection_df(rb_season, 2024, "RB", pos_feature_map["RB"], breakout_thresholds["RB"])
-te_projection_df = create_projection_df(te_season, 2024, "TE", pos_feature_map["TE"], breakout_thresholds["TE"])
-qb_projection_df = create_projection_df(qb_season, 2024, "QB", pos_feature_map["QB"], breakout_thresholds["QB"])
+wr_projection_df = create_projection_df(wr_season, 2024, "WR", pos_feature_map["WR"])
+rb_projection_df = create_projection_df(rb_season, 2024, "RB", pos_feature_map["RB"])
+te_projection_df = create_projection_df(te_season, 2024, "TE", pos_feature_map["TE"])
+qb_projection_df = create_projection_df(qb_season, 2024, "QB", pos_feature_map["QB"])
 
 # Generate predictions
 wr_projection_df["projected_fantasy_points"] = (
-    final_models["WR"].predict(
+    predict_final_ensemble(final_models["WR"], 
         wr_projection_df[pos_feature_map["WR"]]
     )
 )
 
 rb_projection_df["projected_fantasy_points"] = (
-    final_models["RB"].predict(
+    predict_final_ensemble(final_models["RB"], 
         rb_projection_df[pos_feature_map["RB"]]
     )
 )
 
 te_projection_df["projected_fantasy_points"] = (
-    final_models["TE"].predict(
+    predict_final_ensemble(final_models["TE"], 
         te_projection_df[pos_feature_map["TE"]]
     )
 )
 
 qb_projection_df["projected_fantasy_points"] = (
-    final_models["QB"].predict(
+    predict_final_ensemble(final_models["QB"], 
         qb_projection_df[pos_feature_map["QB"]]
     )
 )
@@ -947,7 +949,6 @@ print(
         [
             "player_name",
             "age",
-            "breakout_flag",
             "projected_fantasy_points"
         ]
     ]
@@ -962,7 +963,6 @@ print(
         [
             "player_name",
             "age",
-            "breakout_flag",
             "projected_fantasy_points"
         ]
     ]
@@ -977,7 +977,6 @@ print(
         [
             "player_name",
             "age",
-            "breakout_flag",
             "projected_fantasy_points"
         ]
     ]
@@ -992,7 +991,6 @@ print(
         [
             "player_name",
             "age",
-            "breakout_flag",
             "projected_fantasy_points"
         ]
     ]
@@ -1006,21 +1004,11 @@ print(
 def evaluate_position_for_season(pos_name, model_df, feature_columns, xgb_params, prediction_season):
     train_df = model_df[model_df["next_season"] < prediction_season].sort_values("next_season")
     test_df = model_df[model_df["next_season"] == prediction_season]
-    train_df, test_df = apply_train_only_breakout(train_df, test_df)
 
-    X_train = train_df[feature_columns]
-    y_train = train_df["next_fantasy_points"]
     X_test = test_df[feature_columns]
-    y_test = test_df["next_fantasy_points"]
 
-    eval_model = XGBRegressor(
-        n_estimators=100,
-        **xgb_params,
-        subsample=0.8,
-        random_state=42
-    )
-    eval_model.fit(X_train, y_train)
-    predictions = eval_model.predict(X_test)
+    models = fit_final_ensemble(train_df, feature_columns, xgb_params)
+    predictions = predict_final_ensemble(models, X_test)
 
     comparison = test_df[["player_id", "player_name", "next_fantasy_points"]].copy()
     comparison["predicted"] = predictions
@@ -1077,29 +1065,20 @@ holdout_rows = []
 
 for pos_name, pos_df in position_dfs.items():
     feats = pos_feature_map[pos_name]
-    train_df = pos_df.sort_values("next_season")
     test_df = holdout_dfs[pos_name]
-    train_df, test_df = apply_train_only_breakout(train_df, test_df)
-
-    xgb_model = XGBRegressor(
-        n_estimators=100, subsample=0.8, random_state=42, **best_final_params[pos_name]
-    )
-    xgb_model.fit(train_df[feats], train_df["next_fantasy_points"])
-    linear_model = LinearRegression()
-    linear_model.fit(train_df[feats], train_df["next_fantasy_points"])
+    models = fit_final_ensemble(pos_df, feats, best_final_params[pos_name])
 
     y_test = test_df["next_fantasy_points"]
-    xgb_pred = xgb_model.predict(test_df[feats])
-    linear_pred = linear_model.predict(test_df[feats])
-    ensemble_pred = (xgb_pred + linear_pred) / 2
+    final_pred = predict_final_ensemble(models, test_df[feats])
 
     holdout_rows.append({
         "position": pos_name,
         "n_players": len(test_df),
         "baseline_mae": mean_absolute_error(y_test, test_df["previous_fantasy_points"]),
-        "linear_mae": mean_absolute_error(y_test, linear_pred),
-        "xgboost_mae": mean_absolute_error(y_test, xgb_pred),
-        "ensemble_mae": mean_absolute_error(y_test, ensemble_pred),
+        "linear_mae": mean_absolute_error(y_test, models["linear"].predict(test_df[feats])),
+        "ridge_mae": mean_absolute_error(y_test, models["ridge"].predict(test_df[feats])),
+        "xgboost_mae": mean_absolute_error(y_test, models["xgb"].predict(test_df[feats])),
+        "final_ensemble_mae": mean_absolute_error(y_test, final_pred),
     })
 
 holdout_df = pd.DataFrame(holdout_rows)
