@@ -374,6 +374,69 @@ WR    42.289130
 RB    48.771130
 QB    64.269126
 
+### 1999–2025 data, 20-season walk-forward backtest + 2025 holdout
+
+Data: nflverse weekly stats 1999–2025. Each season from 2005 to 2024 is predicted using only earlier seasons (20 test seasons per position). 2025 is held out and tested once at the end.
+Final model: unweighted average of Linear + Ridge + XGBoost ("Final ensemble" / ens_three_mae).
+
+Training rows (outcome seasons before 2025):
+WR: 3834
+RB: 2660
+TE: 2160
+Features: WR 10, RB 11, TE 11, QB 11
+
+Seasons where the final ensemble beat the baseline (lower MAE), 2005–2024:
+WR: 19 of 20 (avg MAE 44.94 vs baseline 48.72), only loss 2022
+RB: 19 of 20 (avg MAE 49.25 vs baseline 53.43), only loss 2005
+TE: 18 of 20 (avg MAE 29.48 vs baseline 31.91), losses 2007, 2022
+QB: 13 of 20 (avg MAE 60.39 vs baseline 61.79), losses 2009, 2010, 2012–2015, 2018
+
+Average MAE across all 80 season-position rows:
+linear_mae           46.100
+ridge_mae            46.152
+baseline_mae         48.964
+random_forest_mae    47.480
+xgboost_mae          47.123
+ensemble_mae         46.115   (Linear + XGBoost)
+ens_lin_ridge_mae    46.119
+ens_three_mae        46.016   (final: Linear + Ridge + XGBoost)
+
+Best single model count (out of 80): Linear 24, Ensemble 18, Ridge 16, XGBoost 9, Baseline 8, Random Forest 5
+
+WR by season:
+ season  baseline_mae  linear_mae  ridge_mae  random_forest_mae  xgboost_mae  ensemble_mae  ens_three_mae        best_model
+   2005         50.79       48.13      48.15              49.44        49.66         48.62          48.39 Linear Regression
+   2006         50.69       44.99      44.85              46.04        46.69         45.20          44.99  Ridge Regression
+   2007         52.87       49.47      49.50              49.46        49.91         49.54          49.48     Random Forest
+   2008         51.02       46.11      46.13              47.57        48.39         46.27          46.06 Linear Regression
+   2009         45.86       42.16      42.17              43.91        44.92         43.10          42.68 Linear Regression
+   2010         46.58       41.18      41.18              43.37        42.43         41.28          41.13  Ridge Regression
+   2011         48.39       47.11      47.11              48.37        47.38         47.11          47.09          Ensemble
+   2012         52.88       47.25      47.25              48.04        47.43         47.07          47.10          Ensemble
+   2013         53.37       50.03      50.03              51.95        51.05         50.27          50.14 Linear Regression
+   2014         54.26       49.16      49.16              49.30        49.03         48.95          48.99          Ensemble
+   2015         52.93       47.39      47.39              48.50        48.26         47.57          47.40 Linear Regression
+   2016         52.62       46.60      46.60              47.59        47.75         46.44          46.39          Ensemble
+   2017         45.95       40.05      40.05              42.32        42.13         40.62          40.36  Ridge Regression
+   2018         46.83       42.59      42.59              43.76        44.75         43.53          43.16 Linear Regression
+   2019         48.58       45.05      45.05              43.74        43.85         44.01          44.28     Random Forest
+   2020         45.40       42.87      42.87              43.78        43.23         42.68          42.67          Ensemble
+   2021         47.54       45.25      45.26              46.45        45.31         45.00          45.02          Ensemble
+   2022         40.73       41.06      41.06              42.15        41.32         40.96          40.91          Baseline
+   2023         38.85       38.58      38.58              39.13        39.18         38.84          38.76 Linear Regression
+   2024         48.33       43.59      43.59              45.27        44.41         43.90          43.75 Linear Regression
+
+(best_model only compares the six single models / Linear + XGBoost ensemble; ens_three_mae is the final model's column.)
+
+*2025 holdout*
+position  n_players  baseline_mae  linear_mae  ridge_mae  xgboost_mae  final_ensemble_mae
+      WR        178         42.60       38.45      38.45        38.65               38.27
+      RB        108         44.73       45.75      45.73        47.50               45.91
+      TE        105         30.67       26.14      26.08        27.44               26.23
+      QB         63         64.96       60.23      60.23        64.84               60.97
+
+Notes (written by Claude while cleaning up the code, Dec 2026): The code cleanup did not change any numbers; the backtest table matched the pre-cleanup run exactly. With 20 seasons of testing, the final ensemble has the lowest average MAE of every approach, and it beats the baseline in 19 of 20 WR and RB seasons. On the 2025 holdout it beats the baseline for WR, TE, and QB but not RB (45.91 vs 44.73). QB remains the weakest position: the baseline wins 7 of 20 seasons. Linear and Ridge are nearly identical in most seasons, so Ridge's alpha search is usually picking a very small penalty.
+
 # Feature Importance History
 
 Initial note: Feature importance is model-specific, not a property of the data alone. It describes how a particular model used each feature, so it should come from a model that's actually part of the deployed pipeline. I actually used Random Forest for this early on, back when it was still assumed to be the best-performing model, but once the head-to-head validation showed otherwise, importance was recomputed from XGBoost, since XGBoost is one of the two models in the deployed ensemble. As the project develops further, this may shift away from XGBoost as well.
@@ -612,6 +675,67 @@ receiving_yards_per_game    0.058897
    fantasy_points_change    0.011303
    
 Notes: Huge changes to all positions. Top to bottom, the model appears to be favoring age features to a greater extent than it did before. For TEs, Targets becomes the first volume stat to appear at the top of one of these lists. For RBs, top-end features' percentages seem to have dropped to favor volume stats, in particular rushing yards. WRs didn't have the same top-end features dropping, but receiving yards importance was bumped up by 8 percentage points.
+
+### 1999–2025 data, final 3-model ensemble > XGBoost
+
+Best params for final model (by average inner-validation MAE over 2005–2024):
+WR: {'max_depth': 4, 'learning_rate': 0.1, 'reg_lambda': 1.0}
+RB: {'max_depth': 5, 'learning_rate': 0.05, 'reg_lambda': 1.0}
+TE: {'max_depth': 4, 'learning_rate': 0.05, 'reg_lambda': 0.5}
+QB: {'max_depth': 3, 'learning_rate': 0.1, 'reg_lambda': 5.0}
+
+WR feature importance:
+ fantasy_points_per_game    0.503
+ previous_fantasy_points    0.182
+receiving_yards_per_game    0.106
+            prev_2yr_avg    0.041
+       post_peak_decline    0.040
+   fantasy_points_change    0.031
+               age_curve    0.028
+            target_share    0.024
+                   games    0.024
+           receiving_tds    0.022
+
+RB feature importance:
+fantasy_points_per_game    0.396
+previous_fantasy_points    0.222
+      post_peak_decline    0.063
+ rushing_yards_per_game    0.051
+           prev_2yr_avg    0.043
+       carries_per_game    0.041
+  fantasy_points_change    0.040
+              age_curve    0.039
+                  games    0.038
+           target_share    0.037
+          receiving_tds    0.031
+
+TE feature importance:
+ previous_fantasy_points    0.352
+receiving_yards_per_game    0.220
+ fantasy_points_per_game    0.157
+            prev_2yr_avg    0.043
+                   games    0.038
+               age_curve    0.035
+        targets_per_game    0.035
+       post_peak_decline    0.034
+            target_share    0.032
+   fantasy_points_change    0.030
+           receiving_tds    0.024
+
+QB feature importance:
+previous_fantasy_points    0.514
+fantasy_points_per_game    0.120
+           prev_2yr_avg    0.064
+ passing_yards_per_game    0.052
+      post_peak_decline    0.045
+                  games    0.042
+   passing_tds_per_game    0.038
+              age_curve    0.035
+  fantasy_points_change    0.033
+       carries_per_game    0.030
+ rushing_yards_per_game    0.027
+
+Notes (Claude, Dec 2026): With games added as a feature, per-game production overtakes season totals for WR and RB, which makes sense because it separates "good but injured" from "healthy but mediocre."
 
 # Projection History
 
@@ -900,6 +1024,62 @@ Patrick Mahomes 29.289528              0                267.899780
    Kyler Murray 27.400411              1                190.391953
 
    Notes: Addition of improved breakout flags and age curves substantially increased the ceiling of the model, less glaring outliers in either direction from a pure projection standpoint
+
+### 1999–2025 data, final 3-model ensemble (top 10 shown)
+
+Top 10 WR Projections for 2025
+       player_name   age  projected_fantasy_points
+     Ja'Marr Chase  24.8                     289.3
+      Malik Nabers  21.4                     261.0
+  Justin Jefferson  25.5                     258.3
+       CeeDee Lamb  25.7                     257.4
+  Brian Thomas Jr.  22.2                     246.5
+ Amon-Ra St. Brown  25.2                     246.1
+        Puka Nacua  23.6                     229.0
+     Ladd McConkey  23.1                     222.6
+        A.J. Brown  27.5                     220.2
+      Drake London  23.4                     219.0
+
+Top 10 RB Projections for 2025
+       player_name   age  projected_fantasy_points
+    Saquon Barkley  27.9                     262.5
+      Jahmyr Gibbs  22.8                     249.1
+    Bijan Robinson  22.9                     241.2
+     Derrick Henry  31.0                     233.7
+      Bucky Irving  22.4                     227.8
+   Jonathan Taylor  25.9                     213.6
+     De'Von Achane  23.2                     211.7
+        James Cook  25.3                     203.6
+    Kyren Williams  24.3                     203.3
+       Josh Jacobs  26.9                     200.5
+
+Top 10 TE Projections for 2025
+   player_name   age  projected_fantasy_points
+  Brock Bowers  22.1                     236.9
+ George Kittle  31.2                     205.8
+  Trey McBride  25.1                     190.3
+   Sam LaPorta  24.0                     174.4
+  Travis Kelce  35.2                     159.0
+  Mark Andrews  29.3                     148.5
+   Jonnu Smith  29.4                     147.1
+  Tucker Kraft  24.2                     138.2
+Pat Freiermuth  26.2                     132.4
+T.J. Hockenson  27.5                     130.5
+
+Top 10 QB Projections for 2025
+    player_name   age  projected_fantasy_points
+     Josh Allen  28.6                     335.0
+ Jayden Daniels  24.0                     316.3
+  Lamar Jackson  28.0                     307.8
+         Bo Nix  24.8                     285.3
+     Joe Burrow  28.1                     284.7
+    Jalen Hurts  26.4                     281.2
+     Jared Goff  30.2                     272.9
+Patrick Mahomes  29.3                     261.0
+ Justin Herbert  26.8                     254.4
+ Baker Mayfield  29.7                     242.3
+
+Notes (Claude, Dec 2026): Several gaps flagged in earlier runs are closed here. Saquon Barkley is now the #1 RB, and Bijan Robinson, Derrick Henry, Amon-Ra St. Brown, and Malik Nabers are all in the top 10.
 
 # Model Tuning
 

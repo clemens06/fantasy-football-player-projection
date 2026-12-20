@@ -1,12 +1,14 @@
 # To Do
 
 ##  Need to do
-- Add QBs 
 - Update testing to include errors with leakage bug
 - Tune all models and then analyze which is the best and then decide on a best one (AFTER ADDING QBs)
-- Reorganize terminal output so that years and positions are displayed with validation
-- Add MORE DATA 
 - LEARN MORE SQL
+
+## Done
+- Add QBs
+- Reorganize terminal output so that years and positions are displayed with validation
+- Add MORE DATA (now 1999–2025)
 
 ## Project Ideas (in order of priority)
 - Weighted ensemble/Incorporate more models

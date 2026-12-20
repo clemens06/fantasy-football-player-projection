@@ -1,19 +1,14 @@
 import sqlite3
 import pandas as pd
 
-# Load CSVs
+# Load CSVs (run download_data.py first)
 players_df = pd.read_csv("data/raw/players.csv", low_memory=False)
 
-df_2018 = pd.read_csv("data/raw/stats_player_week_2018.csv", low_memory=False)
-df_2019 = pd.read_csv("data/raw/stats_player_week_2019.csv", low_memory=False)
-df_2020 = pd.read_csv("data/raw/stats_player_week_2020.csv", low_memory=False)
-df_2021 = pd.read_csv("data/raw/stats_player_week_2021.csv", low_memory=False)
-df_2022 = pd.read_csv("data/raw/stats_player_week_2022.csv", low_memory=False)
-df_2023 = pd.read_csv("data/raw/stats_player_week_2023.csv", low_memory=False)
-df_2024 = pd.read_csv("data/raw/stats_player_week_2024.csv", low_memory=False)
-
 nfl_df = pd.concat(
-    [df_2018, df_2019, df_2020, df_2021, df_2022, df_2023, df_2024],
+    [
+        pd.read_csv(f"data/raw/stats_player_week_{year}.csv", low_memory=False)
+        for year in range(2018, 2025)
+    ],
     ignore_index=True
 )
 
