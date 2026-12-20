@@ -1,29 +1,57 @@
-import pandas as pd
+"""
+Fantasy football projection pipeline.
 
-from sklearn.linear_model import Ridge
-from sklearn.linear_model import LinearRegression
-from sklearn.metrics import mean_absolute_error
-from sklearn.ensemble import RandomForestRegressor
+load > aggregate to player-seasons > feature engineer > audit features >
+walk-forward backtest (2005-2024) > fit final ensemble > project 2025 >
+error analysis > one-time 2025 holdout test.
 
-from sklearn.model_selection import TimeSeriesSplit
-from xgboost import XGBRegressor
+Run download_data.py first to fetch the raw nflverse CSVs into data/raw/.
+"""
+
+from pathlib import Path
 
 import numpy as np
-
-from sklearn.linear_model import RidgeCV
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression, RidgeCV
+from sklearn.metrics import mean_absolute_error
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from xgboost import XGBRegressor
+
+# ============================================================
+# 0. SETTINGS
+# ============================================================
+
+DATA_DIR = Path(__file__).parent / "data" / "raw"
+FIRST_SEASON = 1999
+LAST_SEASON = 2025            # last season of data on disk
+HOLDOUT_SEASON = 2025         # final test season: never used for training, tuning, or feature decisions
+FIRST_BACKTEST_SEASON = 2005  # first season predicted in the walk-forward backtest
+ERROR_ANALYSIS_SEASON = 2024  # last backtest season, used for the player-level error tables
+
+POSITIONS = ["WR", "RB", "TE", "QB"]
+
+RIDGE_ALPHAS = [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0]
+DEFAULT_XGB_PARAMS = {"max_depth": 3, "learning_rate": 0.05, "reg_lambda": 5.0}
+XGB_GRID = {
+    "max_depth": [2, 3, 4, 5],
+    "learning_rate": [0.01, 0.05, 0.1],
+    "reg_lambda": [0.5, 1.0, 5.0],
+}
+
+
+def print_header(title):
+    print()
+    print("=" * 60)
+    print(title)
+    print("=" * 60)
+
 
 # ============================================================
 # 1. LOAD DATA
 # ============================================================
-
-from pathlib import Path
-
-DATA_DIR = Path(__file__).parent / "data" / "raw"
-FIRST_SEASON = 1999
-LAST_SEASON = 2025      # last season of data on disk
-HOLDOUT_SEASON = 2025   # final test season: never used for training, tuning, or feature decisions
 
 frames = [
     pd.read_csv(DATA_DIR / f"stats_player_week_{year}.csv", low_memory=False)
@@ -31,44 +59,29 @@ frames = [
 ]
 players_df = pd.read_csv(DATA_DIR / "players.csv", low_memory=False)
 
-# Combine NFL data
 nfl_df = pd.concat(frames, ignore_index=True)
-
-# Only regular season
-nfl_df = nfl_df[nfl_df["season_type"] == "REG"].copy()
+nfl_df = nfl_df[nfl_df["season_type"] == "REG"].copy()  # regular season only
 
 # ============================================================
 # 2. FILTER BY POSITION
 # ============================================================
 
-# Sum team pass attempts per week, from QB rows in the full weekly dataset
-team_attempts = (nfl_df[nfl_df["position"] == "QB"]
+# Team pass attempts per week, summed from QB rows. Used for target share.
+team_attempts = (
+    nfl_df[nfl_df["position"] == "QB"]
     .groupby(["season", "week", "team"])["attempts"]
     .sum()
     .reset_index()
     .rename(columns={"attempts": "team_pass_attempts"})
 )
 
-#create a separate WR dataframe
-wr_df = nfl_df[nfl_df["position"] == "WR"].copy()
+raw_position_dfs = {}
+for pos_name in POSITIONS:
+    pos_df = nfl_df[nfl_df["position"] == pos_name].copy()
+    if pos_name != "QB":
+        pos_df = pos_df.merge(team_attempts, on=["season", "week", "team"], how="left")
+    raw_position_dfs[pos_name] = pos_df
 
-# Merge onto the weekly WR data using season, week, and team
-wr_df = wr_df.merge(team_attempts,on=["season", "week", "team"],how="left")
-
-#create a separate RB dataframe
-rb_df = nfl_df[nfl_df["position"] == "RB"].copy()
-
-#add team pass attempts to RB dataframe as well
-rb_df = rb_df.merge(team_attempts,on=["season", "week", "team"],how="left")
-
-#create a separate TE dataframe
-te_df = nfl_df[nfl_df["position"] == "TE"].copy()
-
-#add team pass attempts to TE dataframe as well
-te_df = te_df.merge(team_attempts,on=["season", "week", "team"],how="left")
-
-#create a separate QB dataframe
-qb_df = nfl_df[nfl_df["position"] == "QB"].copy()
 # ============================================================
 # 3. CREATE SEASON-LEVEL POSITIONAL DATA
 # ============================================================
@@ -78,54 +91,24 @@ qb_df = nfl_df[nfl_df["position"] == "QB"].copy()
 # This prevents cases like Nathaniel "Tank" Dell appearing as N.Dell and T.Dell
 # from becoming separate players.
 
-def build_season_table(position_df, agg_spec):
-    return (
-        position_df
-        .groupby(["season", "player_id"])
-        .agg(**agg_spec)
-        .reset_index()
-    )
+RECEIVING_AGG = dict(
+    games=("game_id", "nunique"),
+    carries=("carries", "sum"),
+    rushing_yards=("rushing_yards", "sum"),
+    rushing_tds=("rushing_tds", "sum"),
+    targets=("targets", "sum"),
+    receptions=("receptions", "sum"),
+    receiving_yards=("receiving_yards", "sum"),
+    receiving_tds=("receiving_tds", "sum"),
+    fantasy_points=("fantasy_points", "sum"),
+    fantasy_points_ppr=("fantasy_points_ppr", "sum"),
+    team_pass_attempts=("team_pass_attempts", "sum"),
+)
 
 agg_specs = {
-    "WR": dict(
-        games=("game_id", "nunique"),
-        targets=("targets", "sum"),
-        receptions=("receptions", "sum"),
-        receiving_yards=("receiving_yards", "sum"),
-        receiving_tds=("receiving_tds", "sum"),
-        fantasy_points=("fantasy_points", "sum"),
-        fantasy_points_ppr=("fantasy_points_ppr", "sum"),
-        team_pass_attempts=("team_pass_attempts", "sum"),
-        carries=("carries", "sum"),
-        rushing_yards=("rushing_yards", "sum"),
-        rushing_tds=("rushing_tds", "sum"),
-    ),
-    "RB": dict(
-        games=("game_id", "nunique"),
-        carries=("carries", "sum"),
-        rushing_yards=("rushing_yards", "sum"),
-        rushing_tds=("rushing_tds", "sum"),
-        targets=("targets", "sum"),
-        receptions=("receptions", "sum"),
-        receiving_yards=("receiving_yards", "sum"),
-        receiving_tds=("receiving_tds", "sum"),
-        fantasy_points=("fantasy_points", "sum"),
-        fantasy_points_ppr=("fantasy_points_ppr", "sum"),
-        team_pass_attempts=("team_pass_attempts", "sum"),
-    ),
-    "TE": dict(
-        games=("game_id", "nunique"),
-        carries=("carries", "sum"),
-        rushing_yards=("rushing_yards", "sum"),
-        rushing_tds=("rushing_tds", "sum"),
-        targets=("targets", "sum"),
-        receptions=("receptions", "sum"),
-        receiving_yards=("receiving_yards", "sum"),
-        receiving_tds=("receiving_tds", "sum"),
-        fantasy_points=("fantasy_points", "sum"),
-        fantasy_points_ppr=("fantasy_points_ppr", "sum"),
-        team_pass_attempts=("team_pass_attempts", "sum"),
-    ),
+    "WR": RECEIVING_AGG,
+    "RB": RECEIVING_AGG,
+    "TE": RECEIVING_AGG,
     "QB": dict(
         games=("game_id", "nunique"),
         passing_attempts=("attempts", "sum"),
@@ -141,43 +124,34 @@ agg_specs = {
     ),
 }
 
-raw_position_dfs = {"WR": wr_df, "RB": rb_df, "TE": te_df, "QB": qb_df}
 
-season_tables = {
-    pos_name: build_season_table(raw_df, agg_specs[pos_name])
-    for pos_name, raw_df in raw_position_dfs.items()
-}
+def build_season_table(position_df, agg_spec):
+    return (
+        position_df
+        .groupby(["season", "player_id"])
+        .agg(**agg_spec)
+        .reset_index()
+    )
 
-wr_season = season_tables["WR"]
-rb_season = season_tables["RB"]
-te_season = season_tables["TE"]
-qb_season = season_tables["QB"]
 
 # ============================================================
 # 4. ADD OFFICIAL PLAYER INFORMATION + AGE
 # ============================================================
 
-player_data = players_df[["gsis_id","display_name","birth_date"]].copy()
-player_data["birth_date"] = pd.to_datetime(player_data["birth_date"],errors="coerce")
+player_data = players_df[["gsis_id", "display_name", "birth_date"]].copy()
+player_data["birth_date"] = pd.to_datetime(player_data["birth_date"], errors="coerce")
 
-# Merge player information
-wr_season = wr_season.merge(player_data,left_on="player_id",right_on="gsis_id",how="left")
-rb_season = rb_season.merge(player_data,left_on="player_id",right_on="gsis_id",how="left")
-te_season = te_season.merge(player_data,left_on="player_id",right_on="gsis_id",how="left")
-qb_season = qb_season.merge(player_data,left_on="player_id",right_on="gsis_id",how="left")
 
-# Remove duplicate ID column
-wr_season = wr_season.drop(columns=["gsis_id"])
-rb_season = rb_season.drop(columns=["gsis_id"])
-te_season = te_season.drop(columns=["gsis_id"])
-qb_season = qb_season.drop(columns=["gsis_id"])
+def add_player_info(season_df):
+    return (
+        season_df
+        .merge(player_data, left_on="player_id", right_on="gsis_id", how="left")
+        .drop(columns=["gsis_id"])
+        .rename(columns={"display_name": "player_name"})
+    )
 
-# Rename official name to player_name
-wr_season = wr_season.rename(columns={"display_name": "player_name"})
-rb_season = rb_season.rename(columns={"display_name": "player_name"})
-te_season = te_season.rename(columns={"display_name": "player_name"})
-qb_season = qb_season.rename(columns={"display_name": "player_name"})
 
+# Peak age and spread of each position's age curve
 age_curve_params = {
     "RB": {"peak_age": 25.5, "width": 3.0},
     "WR": {"peak_age": 27.0, "width": 4.0},
@@ -185,11 +159,11 @@ age_curve_params = {
     "QB": {"peak_age": 29.5, "width": 5.5},
 }
 
+
 def prepare_age_features(df, position):
     df = df.copy()
-    params = age_curve_params[position]
-    peak_age = params["peak_age"]
-    width = params["width"]
+    peak_age = age_curve_params[position]["peak_age"]
+    width = age_curve_params[position]["width"]
 
     df["season_end"] = pd.to_datetime(df["season"].astype(str) + "-12-31")
     df["age"] = (df["season_end"] - df["birth_date"]).dt.days / 365.25
@@ -209,23 +183,6 @@ def prepare_age_features(df, position):
     return df
 
 
-wr_season = prepare_age_features(wr_season, "WR")
-rb_season = prepare_age_features(rb_season, "RB")
-te_season = prepare_age_features(te_season, "TE")
-qb_season = prepare_age_features(qb_season, "QB")
-
-
-def add_trend_features(df):
-    """Previous two-season average and the change from it (computed per player)."""
-    df = df.sort_values(["player_id", "season"]).copy()
-
-    df["prev_2yr_avg"] = (
-        df.groupby("player_id")["fantasy_points_ppr"]
-        .transform(lambda s: s.shift(1).rolling(window=2, min_periods=1).mean())
-    )
-    df["fantasy_points_change"] = df["fantasy_points_ppr"] - df["prev_2yr_avg"]
-    return df
-
 # ============================================================
 # 5. CREATE FEATURES
 # ============================================================
@@ -233,8 +190,7 @@ def add_trend_features(df):
 def add_rate_features(df):
     df = df.copy()
 
-    # Any raw counting stat present gets a "_per_game" version.
-    # Naming matches your original convention exactly (e.g. "targets" -> "targets_per_game").
+    # Any raw counting stat present gets a "_per_game" version (e.g. "targets" -> "targets_per_game").
     countable_columns = [
         "targets", "receptions", "receiving_yards", "rushing_yards",
         "rushing_tds", "carries", "passing_attempts", "passing_completions",
@@ -263,59 +219,56 @@ def add_rate_features(df):
         if col.endswith("_per_game")
         or col in ["catch_rate", "yards_per_target", "yards_per_reception", "target_share"]
     ]
-
-    df[ratio_columns] = (
-        df[ratio_columns]
-        .replace([np.inf, -np.inf], np.nan)
-        .fillna(0)
-    )
+    df[ratio_columns] = df[ratio_columns].replace([np.inf, -np.inf], np.nan).fillna(0)
 
     return df
 
-wr_season = add_rate_features(wr_season)
-rb_season = add_rate_features(rb_season)
-te_season = add_rate_features(te_season)
-qb_season = add_rate_features(qb_season)
+
+def add_trend_features(df):
+    """Previous two-season average and the change from it (computed per player)."""
+    df = df.sort_values(["player_id", "season"]).copy()
+
+    df["prev_2yr_avg"] = (
+        df.groupby("player_id")["fantasy_points_ppr"]
+        .transform(lambda s: s.shift(1).rolling(window=2, min_periods=1).mean())
+    )
+    df["fantasy_points_change"] = df["fantasy_points_ppr"] - df["prev_2yr_avg"]
+    return df
+
+
+season_tables = {}
+for pos_name in POSITIONS:
+    season_df = build_season_table(raw_position_dfs[pos_name], agg_specs[pos_name])
+    season_df = add_player_info(season_df)
+    season_df = prepare_age_features(season_df, pos_name)
+    season_df = add_rate_features(season_df)
+    season_tables[pos_name] = season_df
 
 # ============================================================
 # 6. CREATE NEXT-SEASON TARGET
 # ============================================================
 
-wr_season["next_season"] = (wr_season["season"] + 1)
-rb_season["next_season"] = (rb_season["season"] + 1)
-te_season["next_season"] = (te_season["season"] + 1)
-qb_season["next_season"] = (qb_season["season"] + 1)
+def build_model_df(season_df):
+    """One row per player-season that has a following season, with that season's PPR points as the target."""
+    season_df = season_df.copy()
+    season_df["next_season"] = season_df["season"] + 1
 
-future_wr = wr_season[["season","player_id","fantasy_points_ppr"]].copy()
-future_wr = future_wr.rename(columns={"season": "next_season","fantasy_points_ppr":"next_fantasy_points"})
-wr_model_df = wr_season.merge(future_wr,on=["next_season","player_id"],how="inner")
+    future = (
+        season_df[["season", "player_id", "fantasy_points_ppr"]]
+        .rename(columns={"season": "next_season", "fantasy_points_ppr": "next_fantasy_points"})
+    )
+    model_df = season_df.merge(future, on=["next_season", "player_id"], how="inner")
+    model_df["previous_fantasy_points"] = model_df["fantasy_points_ppr"]
 
-future_rb = rb_season[["season","player_id","fantasy_points_ppr"]].copy()
-future_rb = future_rb.rename(columns={"season": "next_season","fantasy_points_ppr":"next_fantasy_points"})
-rb_model_df = rb_season.merge(future_rb,on=["next_season","player_id"],how="inner")
+    model_df = add_trend_features(model_df)
 
-future_te = te_season[["season","player_id","fantasy_points_ppr"]].copy()
-future_te = future_te.rename(columns={"season": "next_season","fantasy_points_ppr":"next_fantasy_points"})
-te_model_df = te_season.merge(future_te,on=["next_season","player_id"],how="inner")
+    # No prior seasons means no trend: fill with 0
+    model_df["prev_2yr_avg"] = model_df["prev_2yr_avg"].fillna(0)
+    model_df["fantasy_points_change"] = model_df["fantasy_points_change"].fillna(0)
+    return model_df
 
-future_qb = qb_season[["season","player_id","fantasy_points_ppr"]].copy()
-future_qb = future_qb.rename(columns={"season": "next_season","fantasy_points_ppr":"next_fantasy_points"})
-qb_model_df = qb_season.merge(future_qb,on=["next_season","player_id"],how="inner")
 
-# Previous-season fantasy points
-wr_model_df["previous_fantasy_points"] = (wr_model_df["fantasy_points_ppr"])
-rb_model_df["previous_fantasy_points"] = (rb_model_df["fantasy_points_ppr"])
-te_model_df["previous_fantasy_points"] = (te_model_df["fantasy_points_ppr"])
-qb_model_df["previous_fantasy_points"] = (qb_model_df["fantasy_points_ppr"])
-
-model_dfs = {"WR": wr_model_df, "RB": rb_model_df, "TE": te_model_df, "QB": qb_model_df}
-
-for pos_name, df in list(model_dfs.items()):
-    model_dfs[pos_name] = add_trend_features(df)
-
-wr_model_df, rb_model_df, te_model_df, qb_model_df = (
-    model_dfs["WR"], model_dfs["RB"], model_dfs["TE"], model_dfs["QB"]
-)
+position_dfs = {pos_name: build_model_df(season_tables[pos_name]) for pos_name in POSITIONS}
 
 # ============================================================
 # 7. DEFINE FEATURES
@@ -324,10 +277,7 @@ wr_model_df, rb_model_df, te_model_df, qb_model_df = (
 # Final pruning pass: keep one representative volume metric per cluster and avoid
 # carrying overlapping receiving/volume variables together. Emphasis stays on
 # previous production, per-game production, availability (games), and trend behavior.
-wr_features = [
-    "receiving_yards_per_game",
-    "receiving_tds",
-    "target_share",
+SHARED_FEATURES = [
     "previous_fantasy_points",
     "fantasy_points_per_game",
     "prev_2yr_avg",
@@ -337,105 +287,30 @@ wr_features = [
     "post_peak_decline",
 ]
 
-rb_features = [
-    "rushing_yards_per_game",
-    "carries_per_game",
-    "receiving_tds",
-    "target_share",
-    "previous_fantasy_points",
-    "fantasy_points_per_game",
-    "prev_2yr_avg",
-    "fantasy_points_change",
-    "games",
-    "age_curve",
-    "post_peak_decline",
-]
-
-te_features = [
-    "receiving_yards_per_game",
-    "targets_per_game",
-    "receiving_tds",
-    "target_share",
-    "previous_fantasy_points",
-    "fantasy_points_per_game",
-    "prev_2yr_avg",
-    "fantasy_points_change",
-    "games",
-    "age_curve",
-    "post_peak_decline",
-]
-
-qb_features = [
-    "passing_yards_per_game",
-    "passing_tds_per_game",
-    "carries_per_game",
-    "rushing_yards_per_game",
-    "previous_fantasy_points",
-    "fantasy_points_per_game",
-    "prev_2yr_avg",
-    "fantasy_points_change",
-    "games",
-    "age_curve",
-    "post_peak_decline",
-]
-# Missing values cleaning
-position_dfs = {"WR": wr_model_df, "RB": rb_model_df, "TE": te_model_df, "QB": qb_model_df}
-
-for pos_name, df in position_dfs.items():
-    params = age_curve_params[pos_name]
-    peak_age = params["peak_age"]
-    width = params["width"]
-    prime_low = round(peak_age - 2)
-    prime_high = round(peak_age + 2)
-
-    # Fill age with player's own average, then position median
-    df["age"] = df.groupby("player_id")["age"].transform(lambda x: x.fillna(x.mean()))
-    df["age"] = df["age"].fillna(df["age"].median())
-
-    # Recalculate age-derived features using this position's own curve
-    df["age_sq"] = df["age"] ** 2
-    df["age_curve"] = np.exp(-((df["age"] - peak_age) ** 2) / (2 * width ** 2))
-    df["prime_age_bonus"] = np.where(df["age"].between(prime_low, prime_high), 1, 0)
-    df["post_peak_decline"] = np.maximum(df["age"] - peak_age, 0)
-
-    # Fill trend features with 0 (no prior data)
-    df["prev_2yr_avg"] = df["prev_2yr_avg"].fillna(0)
-    df["fantasy_points_change"] = df["fantasy_points_change"].fillna(0)
-
-    # Fill ratio features with 0
-    ratio_columns = [
-        "targets_per_game", "receptions_per_game", "receiving_yards_per_game",
-        "catch_rate", "yards_per_target", "yards_per_reception",
-        "fantasy_points_per_game", "rushing_yards_per_game", "rushing_tds_per_game",
-        "carries_per_game", "target_share", "passing_attempts_per_game",
-        "passing_completions_per_game", "passing_yards_per_game",
-        "passing_tds_per_game", "passing_interceptions_per_game",
-    ]
-
-    for col in ratio_columns:
-        if col in df.columns:
-            df[col] = df[col].replace([np.inf, -np.inf], np.nan).fillna(0)
-
+pos_feature_map = {
+    "WR": ["receiving_yards_per_game", "receiving_tds", "target_share"] + SHARED_FEATURES,
+    "RB": ["rushing_yards_per_game", "carries_per_game", "receiving_tds", "target_share"] + SHARED_FEATURES,
+    "TE": ["receiving_yards_per_game", "targets_per_game", "receiving_tds", "target_share"] + SHARED_FEATURES,
+    "QB": ["passing_yards_per_game", "passing_tds_per_game", "carries_per_game", "rushing_yards_per_game"]
+          + SHARED_FEATURES,
+}
 
 # ============================================================
 # 8. FEATURE ENGINEERING AUDIT
 # ============================================================
 
-
-def feature_audit(df, feature_columns, target_col="next_fantasy_points"):
+def feature_audit(df, feature_columns, pos_name, target_col="next_fantasy_points"):
     numeric_df = df[feature_columns + [target_col]].copy()
 
     feature_summary = []
     for col in feature_columns:
-        if col not in numeric_df.columns:
-            continue
         s = numeric_df[col]
         feature_summary.append({
             "feature": col,
             "missing_rate": float(s.isna().mean()),
             "mean": float(s.mean()) if not s.empty else np.nan,
             "std": float(s.std()) if not s.empty else np.nan,
-            "target_corr": float(numeric_df[col].corr(numeric_df[target_col])) if s.notna().any() else np.nan,
+            "target_corr": float(s.corr(numeric_df[target_col])) if s.notna().any() else np.nan,
         })
 
     feature_summary_df = pd.DataFrame(feature_summary)
@@ -450,15 +325,9 @@ def feature_audit(df, feature_columns, target_col="next_fantasy_points"):
             if pd.notna(value) and value > 0.9:
                 highly_correlated_pairs.append((col_i, col_j, float(value)))
 
-    zero_variance = [
-        col for col in feature_columns
-        if col in numeric_df.columns and numeric_df[col].nunique(dropna=True) <= 1
-    ]
+    zero_variance = [col for col in feature_columns if numeric_df[col].nunique(dropna=True) <= 1]
 
-    print()
-    print("=" * 60)
-    print("FEATURE ENGINEERING AUDIT")
-    print("=" * 60)
+    print_header(f"FEATURE ENGINEERING AUDIT ({pos_name})")
     print("Top features by absolute correlation to target:")
     print(
         feature_summary_df
@@ -470,10 +339,7 @@ def feature_audit(df, feature_columns, target_col="next_fantasy_points"):
 
     print()
     print("Zero-variance or near-constant features:")
-    if zero_variance:
-        print(zero_variance)
-    else:
-        print("None")
+    print(zero_variance if zero_variance else "None")
 
     print()
     print("Highly correlated feature pairs (> 0.9):")
@@ -483,250 +349,199 @@ def feature_audit(df, feature_columns, target_col="next_fantasy_points"):
     else:
         print("None")
 
+
+print_header("CROSS-SEASON MODEL VALIDATION")
+
+for pos_name, pos_df in position_dfs.items():
+    feature_audit(pos_df, pos_feature_map[pos_name], pos_name)
+
+# ============================================================
+# 9. MODEL HELPERS
+# ============================================================
+
+def make_xgb(params):
+    return XGBRegressor(n_estimators=100, subsample=0.8, random_state=42, **params)
+
+
+def make_ridge():
+    return make_pipeline(
+        StandardScaler(),
+        RidgeCV(alphas=RIDGE_ALPHAS, scoring="neg_mean_absolute_error", cv=TimeSeriesSplit(n_splits=5)),
+    )
+
+
+def tune_xgb(train_df, feature_columns):
+    """Grid-search XGBoost on the last training season (inner validation).
+
+    Returns (best_params, best_inner_mae). With fewer than two training seasons
+    there is nothing to validate on, so the defaults are returned with an MAE of inf.
+    """
+    best_params = dict(DEFAULT_XGB_PARAMS)
+    best_mae = float("inf")
+
+    training_seasons = sorted(train_df["next_season"].unique())
+    if len(training_seasons) < 2:
+        return best_params, best_mae
+
+    inner_validation_season = training_seasons[-1]
+    inner_train_df = train_df[train_df["next_season"] < inner_validation_season]
+    inner_validation_df = train_df[train_df["next_season"] == inner_validation_season]
+
+    X_inner_train = inner_train_df[feature_columns]
+    y_inner_train = inner_train_df["next_fantasy_points"]
+    X_inner_validation = inner_validation_df[feature_columns]
+    y_inner_validation = inner_validation_df["next_fantasy_points"]
+
+    for max_depth in XGB_GRID["max_depth"]:
+        for learning_rate in XGB_GRID["learning_rate"]:
+            for reg_lambda in XGB_GRID["reg_lambda"]:
+                params = {"max_depth": max_depth, "learning_rate": learning_rate, "reg_lambda": reg_lambda}
+                candidate = make_xgb(params).fit(X_inner_train, y_inner_train)
+                inner_mae = mean_absolute_error(y_inner_validation, candidate.predict(X_inner_validation))
+                if inner_mae < best_mae:
+                    best_mae = inner_mae
+                    best_params = params
+
+    return best_params, best_mae
+
+
+def fit_final_ensemble(train_df, feature_columns, xgb_params):
+    """Final model: unweighted average of Linear, Ridge, and XGBoost."""
+    train_df = train_df.sort_values("next_season")  # keeps TimeSeriesSplit in time order
+    X = train_df[feature_columns]
+    y = train_df["next_fantasy_points"]
+
     return {
-        "feature_summary": feature_summary_df,
-        "zero_variance": zero_variance,
-        "highly_correlated_pairs": highly_correlated_pairs,
+        "linear": LinearRegression().fit(X, y),
+        "ridge": make_ridge().fit(X, y),
+        "xgb": make_xgb(xgb_params).fit(X, y),
     }
 
 
+def predict_final_ensemble(models, X):
+    return (models["linear"].predict(X) + models["ridge"].predict(X) + models["xgb"].predict(X)) / 3
+
+
 # ============================================================
-# 9. CROSS-SEASON MODEL VALIDATION
+# 10. WALK-FORWARD BACKTEST
 # ============================================================
 
-print()
-print("=" * 60)
-print("CROSS-SEASON MODEL VALIDATION")
-print("=" * 60)
-
-pos_feature_map = {"WR": wr_features,"RB": rb_features,"TE": te_features,"QB": qb_features}
-
-for pos_name, pos_df in position_dfs.items():
-    feature_audit(pos_df, pos_feature_map[pos_name])
-
-position_dfs = {"WR": wr_model_df,"RB": rb_model_df,"TE": te_model_df,"QB": qb_model_df}
-
+# Set the holdout season aside before anything else touches it.
 holdout_dfs = {pos: df[df["next_season"] == HOLDOUT_SEASON].copy() for pos, df in position_dfs.items()}
 position_dfs = {pos: df[df["next_season"] < HOLDOUT_SEASON].copy() for pos, df in position_dfs.items()}
 
+# For each prediction season Y, train only on rows whose outcome season is before Y,
+# and test on rows whose outcome season is Y.
 validation_results = []
 tuning_results = []
 
-for prediction_season in range(2005, HOLDOUT_SEASON):
+for prediction_season in range(FIRST_BACKTEST_SEASON, HOLDOUT_SEASON):
     for pos_name, pos_df in position_dfs.items():
+        feats = pos_feature_map[pos_name]
         train_df = pos_df[pos_df["next_season"] < prediction_season].sort_values("next_season").copy()
         test_df = pos_df[pos_df["next_season"] == prediction_season].copy()
 
         if train_df.empty or test_df.empty:
             continue
 
-
-        X_train = train_df[pos_feature_map[pos_name]]
+        X_train = train_df[feats]
         y_train = train_df["next_fantasy_points"]
-        X_test = test_df[pos_feature_map[pos_name]]
+        X_test = test_df[feats]
         y_test = test_df["next_fantasy_points"]
 
-        # Must be inside both loops
-        best_xgb_mae = float("inf")
-        best_xgb_params = {
-            "max_depth": 3,
-            "learning_rate": 0.05,
-            "reg_lambda": 5.0
-        }
+        print(f"--- {prediction_season} {pos_name} ---")
 
-        training_seasons = sorted(train_df["next_season"].unique())
+        best_xgb_params, best_xgb_mae = tune_xgb(train_df, feats)
 
-        if len(training_seasons) >= 2:
-            inner_validation_season = training_seasons[-1]
+        xgb_predictions = make_xgb(best_xgb_params).fit(X_train, y_train).predict(X_test)
+        baseline_predictions = test_df["previous_fantasy_points"]  # "repeat last season"
+        linear_predictions = LinearRegression().fit(X_train, y_train).predict(X_test)
 
-            inner_train_df = train_df[
-                train_df["next_season"] < inner_validation_season
-            ]
-            inner_validation_df = train_df[
-                train_df["next_season"] == inner_validation_season
-            ]
-
-            X_inner_train = inner_train_df[pos_feature_map[pos_name]]
-            y_inner_train = inner_train_df["next_fantasy_points"]
-            X_inner_validation = inner_validation_df[pos_feature_map[pos_name]]
-            y_inner_validation = inner_validation_df["next_fantasy_points"]
-
-            for max_depth in [2, 3, 4, 5]:
-                for learning_rate in [0.01, 0.05, 0.1]:
-                    for reg_lambda in [0.5, 1.0, 5.0]:
-                        candidate_model = XGBRegressor(
-                            n_estimators=100,
-                            max_depth=max_depth,
-                            learning_rate=learning_rate,
-                            reg_lambda=reg_lambda,
-                            subsample=0.8,
-                            random_state=42
-                        )
-
-                        candidate_model.fit(X_inner_train, y_inner_train)
-                        inner_predictions = candidate_model.predict(
-                            X_inner_validation
-                        )
-                        inner_mae = mean_absolute_error(
-                            y_inner_validation,
-                            inner_predictions
-                        )
-
-                        if inner_mae < best_xgb_mae:
-                            best_xgb_mae = inner_mae
-                            best_xgb_params = {
-                                "max_depth": max_depth,
-                                "learning_rate": learning_rate,
-                                "reg_lambda": reg_lambda
-                            }
-
-        # This must be outside the if block, so 2020 is evaluated too
-        xgb_model = XGBRegressor(
-            n_estimators=100,
-            **best_xgb_params,
-            subsample=0.8,
-            random_state=42
-        )
-
-        xgb_model.fit(X_train, y_train)
-        xgb_predictions = xgb_model.predict(X_test)
-        xgb_mae = mean_absolute_error(y_test, xgb_predictions)
-        print("XGBoost parameters:", best_xgb_params)
-        print("XGBoost MAE:", round(xgb_mae, 2))
-
-        # Baseline
-        baseline_predictions = (test_df["previous_fantasy_points"])
-        baseline_mae = mean_absolute_error(y_test,baseline_predictions)
-        print("Baseline MAE:",round(baseline_mae, 2))
-
-        # Linear Regression
-        linear_model = LinearRegression()
-        linear_model.fit(X_train, y_train)
-        linear_predictions = (linear_model.predict(X_test))
-        linear_mae = mean_absolute_error(y_test,linear_predictions)
-        print("Linear Regression MAE:", round(linear_mae, 2))
-
-        # Ridge Regression
-        ridge_model = make_pipeline(
-        StandardScaler(),
-        RidgeCV(
-        alphas=[0.01, 0.1, 1.0, 10.0, 100.0, 1000.0],
-        scoring="neg_mean_absolute_error",
-        cv=TimeSeriesSplit(n_splits=5)
-    )
-)
-        ridge_model.fit(X_train, y_train)
+        ridge_model = make_ridge().fit(X_train, y_train)
         ridge_predictions = ridge_model.predict(X_test)
-        selected_alpha = ridge_model.named_steps["ridgecv"].alpha_
-        print("Ridge alpha:", selected_alpha)
-        ridge_mae = mean_absolute_error(y_test,ridge_predictions)
-        print("Ridge Regression MAE:",round(ridge_mae, 2))
 
-        # Random Forest
-        rf_model = RandomForestRegressor(n_estimators=300,max_depth=8,random_state=42,n_jobs=-1)
-        rf_model.fit(X_train,y_train)
-        rf_predictions = (rf_model.predict(X_test))
-        rf_mae = mean_absolute_error(y_test,rf_predictions)
-        print("Random Forest MAE:",round(rf_mae, 2))
-
-        # Simple Ensemble (Linear + XGBoost average)
-        ensemble_predictions = (linear_predictions + xgb_predictions) / 2
-        ensemble_mae = mean_absolute_error(y_test,ensemble_predictions)
-        print("Ensemble MAE:",round(ensemble_mae, 2))
-
-        ens_lin_ridge_mae = mean_absolute_error(y_test, (linear_predictions + ridge_predictions) / 2)
-        ens_three_mae = mean_absolute_error(y_test, (linear_predictions + ridge_predictions + xgb_predictions) / 3)
+        rf_model = RandomForestRegressor(n_estimators=300, max_depth=8, random_state=42, n_jobs=-1)
+        rf_predictions = rf_model.fit(X_train, y_train).predict(X_test)
 
         model_maes = {
-            "Linear Regression": linear_mae,
-            "Ridge Regression": ridge_mae,
-            "Baseline": baseline_mae,
-            "Random Forest": rf_mae,
-            "XGBoost": xgb_mae,
-            "Ensemble": ensemble_mae
+            "Baseline": mean_absolute_error(y_test, baseline_predictions),
+            "Linear Regression": mean_absolute_error(y_test, linear_predictions),
+            "Ridge Regression": mean_absolute_error(y_test, ridge_predictions),
+            "Random Forest": mean_absolute_error(y_test, rf_predictions),
+            "XGBoost": mean_absolute_error(y_test, xgb_predictions),
+            "Ensemble": mean_absolute_error(y_test, (linear_predictions + xgb_predictions) / 2),
         }
+        ens_lin_ridge_mae = mean_absolute_error(y_test, (linear_predictions + ridge_predictions) / 2)
+        ens_three_mae = mean_absolute_error(
+            y_test, (linear_predictions + ridge_predictions + xgb_predictions) / 3
+        )
 
-        best_model_name, best_model_mae = min(model_maes.items(),key=lambda x: x[1])
+        print("XGBoost parameters:", best_xgb_params)
+        print("Ridge alpha:", ridge_model.named_steps["ridgecv"].alpha_)
+        for model_name, mae in model_maes.items():
+            print(f"{model_name} MAE: {mae:.2f}")
+        print(f"Final ensemble (Linear + Ridge + XGBoost) MAE: {ens_three_mae:.2f}")
 
-        print("Best model this season:", best_model_name, "(MAE:", round(best_model_mae, 2), ")")
-
+        best_model_name, best_model_mae = min(model_maes.items(), key=lambda x: x[1])
+        print(f"Best model this season: {best_model_name} (MAE: {best_model_mae:.2f})")
         print()
 
         validation_results.append({
-        "season": prediction_season,
-        "position": pos_name,
-        "linear_mae": linear_mae,
-        "ridge_mae": ridge_mae,
-        "baseline_mae": baseline_mae,
-        "random_forest_mae": rf_mae,
-        "xgboost_mae": xgb_mae,
-        "ensemble_mae": ensemble_mae,
-        "ens_lin_ridge_mae": ens_lin_ridge_mae,
-        "ens_three_mae": ens_three_mae,
-        "best_model": best_model_name,
-        "best_mae": best_model_mae
+            "season": prediction_season,
+            "position": pos_name,
+            "linear_mae": model_maes["Linear Regression"],
+            "ridge_mae": model_maes["Ridge Regression"],
+            "baseline_mae": model_maes["Baseline"],
+            "random_forest_mae": model_maes["Random Forest"],
+            "xgboost_mae": model_maes["XGBoost"],
+            "ensemble_mae": model_maes["Ensemble"],
+            "ens_lin_ridge_mae": ens_lin_ridge_mae,
+            "ens_three_mae": ens_three_mae,
+            "best_model": best_model_name,
+            "best_mae": best_model_mae,
         })
 
         tuning_results.append({
-        "season": prediction_season,
-        "position": pos_name,
-        "xgb_max_depth": best_xgb_params["max_depth"],
-        "xgb_learning_rate": best_xgb_params["learning_rate"],
-        "xgb_reg_lambda": best_xgb_params["reg_lambda"],
-        "tuning_mae": best_xgb_mae,
-        "test_mae": xgb_mae
+            "season": prediction_season,
+            "position": pos_name,
+            "xgb_max_depth": best_xgb_params["max_depth"],
+            "xgb_learning_rate": best_xgb_params["learning_rate"],
+            "xgb_reg_lambda": best_xgb_params["reg_lambda"],
+            "tuning_mae": best_xgb_mae,
+            "test_mae": model_maes["XGBoost"],
         })
 
-#Tuning Xgboost
-print()
-print("=" * 60)
-print("XGBoost HYPERPARAMETER TUNING")
-print("=" * 60)
+# ============================================================
+# 11. XGBoost HYPERPARAMETER SELECTION
+# ============================================================
+
+print_header("XGBoost HYPERPARAMETER TUNING")
 
 tuning_df = pd.DataFrame(tuning_results)
 print(tuning_df.to_string(index=False))
 
-# Select final parameters using average tuning MAE.
-# Exclude 2020 rows because they have no inner validation season.
-valid_tuning = tuning_df[
-    np.isfinite(tuning_df["tuning_mae"])
-].copy()
+# Pick each position's final parameters by average inner-validation MAE.
+# Rows without an inner validation season (tuning_mae = inf) are skipped.
+valid_tuning = tuning_df[np.isfinite(tuning_df["tuning_mae"])]
 
 parameter_scores = (
     valid_tuning
-    .groupby(
-        [
-            "position",
-            "xgb_max_depth",
-            "xgb_learning_rate",
-            "xgb_reg_lambda"
-        ],
-        as_index=False
-    )["tuning_mae"]
+    .groupby(["position", "xgb_max_depth", "xgb_learning_rate", "xgb_reg_lambda"], as_index=False)["tuning_mae"]
     .mean()
     .sort_values(["position", "tuning_mae"])
 )
 
 best_final_params = {}
-
 for pos_name in position_dfs:
-    position_scores = parameter_scores[
-        parameter_scores["position"] == pos_name
-    ]
-
+    position_scores = parameter_scores[parameter_scores["position"] == pos_name]
     if position_scores.empty:
-        best_final_params[pos_name] = {
-            "max_depth": 3,
-            "learning_rate": 0.05,
-            "reg_lambda": 5.0
-        }
+        best_final_params[pos_name] = dict(DEFAULT_XGB_PARAMS)
     else:
         best_row = position_scores.iloc[0]
-
         best_final_params[pos_name] = {
             "max_depth": int(best_row["xgb_max_depth"]),
             "learning_rate": float(best_row["xgb_learning_rate"]),
-            "reg_lambda": float(best_row["xgb_reg_lambda"])
+            "reg_lambda": float(best_row["xgb_reg_lambda"]),
         }
 
 print()
@@ -735,79 +550,27 @@ for pos_name, params in best_final_params.items():
     print(f"{pos_name}: {params}")
 
 # ============================================================
-# FINAL MODEL: average of Linear, Ridge, and XGBoost
-# (chosen by the 2005-2024 backtest: best average MAE, and best in the most recent decade)
+# 12. XGBoost FEATURE IMPORTANCE
 # ============================================================
 
-RIDGE_ALPHAS = [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0]
-
-
-def fit_final_ensemble(train_df, feature_columns, xgb_params):
-    train_df = train_df.sort_values("next_season")  # keeps TimeSeriesSplit in time order
-    X = train_df[feature_columns]
-    y = train_df["next_fantasy_points"]
-
-    linear = LinearRegression().fit(X, y)
-    ridge = make_pipeline(
-        StandardScaler(),
-        RidgeCV(
-            alphas=RIDGE_ALPHAS,
-            scoring="neg_mean_absolute_error",
-            cv=TimeSeriesSplit(n_splits=5),
-        ),
-    ).fit(X, y)
-    xgb = XGBRegressor(
-        n_estimators=100, subsample=0.8, random_state=42, **xgb_params
-    ).fit(X, y)
-    return {"linear": linear, "ridge": ridge, "xgb": xgb}
-
-
-def predict_final_ensemble(models, X):
-    return (
-        models["linear"].predict(X)
-        + models["ridge"].predict(X)
-        + models["xgb"].predict(X)
-    ) / 3
-
-
-# ============================================================
-# 10. XGBoost  FEATURE IMPORTANCE
-# ============================================================
-
-print()
-print("=" * 60)
-print("XGBoost FEATURE IMPORTANCE")
-print("=" * 60)
-
-position_models = {}
+print_header("XGBoost FEATURE IMPORTANCE")
 
 for pos_name, pos_df in position_dfs.items():
-    model = XGBRegressor(
-        n_estimators=100,
-        max_depth=best_final_params[pos_name]['max_depth'],
-        learning_rate=best_final_params[pos_name]['learning_rate'],
-        reg_lambda=best_final_params[pos_name]['reg_lambda'],
-        subsample=0.8,
-        random_state=42
+    feats = pos_feature_map[pos_name]
+    model = make_xgb(best_final_params[pos_name]).fit(pos_df[feats], pos_df["next_fantasy_points"])
+    importance_df = (
+        pd.DataFrame({"feature": feats, "importance": model.feature_importances_})
+        .sort_values("importance", ascending=False)
     )
-    model.fit(pos_df[pos_feature_map[pos_name]],pos_df["next_fantasy_points"])
-    position_models[pos_name] = model
-
-for pos_name, model in position_models.items():
-    importance_df = pd.DataFrame({"feature": pos_feature_map[pos_name],"importance": model.feature_importances_}).sort_values("importance", ascending=False)
-
     print()
     print(f"{pos_name} feature importance:")
     print(importance_df.head(20).to_string(index=False))
 
 # ============================================================
-# 11. MODEL SUMMARY
+# 13. BACKTEST SUMMARY
 # ============================================================
 
-print()
-print("=" * 60)
-print("MODEL SUMMARY")
-print("=" * 60)
+print_header("MODEL SUMMARY")
 
 for pos_name, df in position_dfs.items():
     print(f"{pos_name}: {len(df)} training rows, {len(pos_feature_map[pos_name])} features")
@@ -817,12 +580,9 @@ summary_df = pd.DataFrame(validation_results)
 print()
 print(summary_df.head(15))
 
-# average MAE by position
-pos_avg_mae = (summary_df.groupby("position")["best_mae"].mean().sort_values())
-
 print()
 print("Average best MAE by position:")
-print(pos_avg_mae)
+print(summary_df.groupby("position")["best_mae"].mean().sort_values())
 
 model_cols = [
     "linear_mae",
@@ -835,39 +595,39 @@ model_cols = [
     "ens_three_mae",
 ]
 
-# average MAE per model across seasons
 avg_mae_by_model = summary_df[model_cols].mean()
-overall_best_model = avg_mae_by_model.idxmin()
-overall_best_mae = avg_mae_by_model.min()
 
-print()
-print("=" * 60)
-print("OVERALL BEST MODEL")
-print("=" * 60)
-print("Best model by average MAE:", overall_best_model)
-print("Average MAE:", round(overall_best_mae, 2))
+print_header("OVERALL BEST MODEL")
+print("Best model by average MAE:", avg_mae_by_model.idxmin())
+print("Average MAE:", round(avg_mae_by_model.min(), 2))
 print(avg_mae_by_model.round(3))
 
-# ============================================================
-# 12. GENERATE 2025 PROJECTIONS
-# ============================================================
-
+# How often the final ensemble beat the "repeat last season" baseline
+n_seasons = summary_df["season"].nunique()
 print()
-print("=" * 60)
-print("2025 PROJECTIONS")
-print("=" * 60)
-
-final_models = {}
-
-for pos_name, pos_df in position_dfs.items():
-    final_models[pos_name] = fit_final_ensemble(
-        pos_df, pos_feature_map[pos_name], best_final_params[pos_name]
+print(f"Seasons where the final ensemble beat the baseline ({FIRST_BACKTEST_SEASON}-{HOLDOUT_SEASON - 1}):")
+for pos_name, pos_summary in summary_df.groupby("position", sort=False):
+    wins = int((pos_summary["ens_three_mae"] < pos_summary["baseline_mae"]).sum())
+    print(
+        f"  {pos_name}: {wins} of {len(pos_summary)}"
+        f" (avg MAE {pos_summary['ens_three_mae'].mean():.2f} vs baseline {pos_summary['baseline_mae'].mean():.2f})"
     )
+print(f"  ({n_seasons} seasons tested)")
+
+# ============================================================
+# 14. GENERATE 2025 PROJECTIONS
+# ============================================================
+
+print_header(f"{HOLDOUT_SEASON} PROJECTIONS")
+
+final_models = {
+    pos_name: fit_final_ensemble(pos_df, pos_feature_map[pos_name], best_final_params[pos_name])
+    for pos_name, pos_df in position_dfs.items()
+}
+
 
 def create_projection_df(season_df, season, position, feature_columns):
-    projection_df = season_df.copy()
-    projection_df = projection_df.sort_values(["player_id", "season"]).copy()
-
+    projection_df = season_df.sort_values(["player_id", "season"]).copy()
     projection_df = add_trend_features(projection_df)
 
     projection_df = projection_df[projection_df["season"] == season].copy()
@@ -875,169 +635,53 @@ def create_projection_df(season_df, season, position, feature_columns):
 
     projection_df = prepare_age_features(projection_df, position)
 
-    trend_columns = ["prev_2yr_avg", "fantasy_points_change"]
-    projection_df[trend_columns] = (
-        projection_df[trend_columns]
-        .replace([np.inf, -np.inf], np.nan)
-        .fillna(0)
-    )
-
-    projection_df[feature_columns] = (
-        projection_df[feature_columns]
-        .replace([np.inf, -np.inf], np.nan)
-        .fillna(0)
-    )
+    fill_columns = list(dict.fromkeys(["prev_2yr_avg", "fantasy_points_change"] + feature_columns))
+    projection_df[fill_columns] = projection_df[fill_columns].replace([np.inf, -np.inf], np.nan).fillna(0)
 
     return projection_df
 
 
-wr_projection_df = create_projection_df(wr_season, 2024, "WR", pos_feature_map["WR"])
-rb_projection_df = create_projection_df(rb_season, 2024, "RB", pos_feature_map["RB"])
-te_projection_df = create_projection_df(te_season, 2024, "TE", pos_feature_map["TE"])
-qb_projection_df = create_projection_df(qb_season, 2024, "QB", pos_feature_map["QB"])
+for pos_name in POSITIONS:
+    feats = pos_feature_map[pos_name]
+    projection_df = create_projection_df(season_tables[pos_name], HOLDOUT_SEASON - 1, pos_name, feats)
+    projection_df["projected_fantasy_points"] = predict_final_ensemble(final_models[pos_name], projection_df[feats])
+    projection_df = projection_df.sort_values("projected_fantasy_points", ascending=False)
 
-# Generate predictions
-wr_projection_df["projected_fantasy_points"] = (
-    predict_final_ensemble(final_models["WR"], 
-        wr_projection_df[pos_feature_map["WR"]]
-    )
-)
+    print()
+    print(f"Top 20 {pos_name} Projections for {HOLDOUT_SEASON}")
+    print(projection_df[["player_name", "age", "projected_fantasy_points"]].head(20).to_string(index=False))
 
-rb_projection_df["projected_fantasy_points"] = (
-    predict_final_ensemble(final_models["RB"], 
-        rb_projection_df[pos_feature_map["RB"]]
-    )
-)
-
-te_projection_df["projected_fantasy_points"] = (
-    predict_final_ensemble(final_models["TE"], 
-        te_projection_df[pos_feature_map["TE"]]
-    )
-)
-
-qb_projection_df["projected_fantasy_points"] = (
-    predict_final_ensemble(final_models["QB"], 
-        qb_projection_df[pos_feature_map["QB"]]
-    )
-)
-
-# Sort projections
-wr_projection_df = wr_projection_df.sort_values(
-    "projected_fantasy_points",
-    ascending=False
-)
-
-rb_projection_df = rb_projection_df.sort_values(
-    "projected_fantasy_points",
-    ascending=False
-)
-
-te_projection_df = te_projection_df.sort_values(
-    "projected_fantasy_points",
-    ascending=False
-)
-
-qb_projection_df = qb_projection_df.sort_values(
-    "projected_fantasy_points",
-    ascending=False
-)
-
-print()
-print("Top 20 WR Projections for 2025")
-print(
-    wr_projection_df[
-        [
-            "player_name",
-            "age",
-            "projected_fantasy_points"
-        ]
-    ]
-    .head(20)
-    .to_string(index=False)
-)
-
-print()
-print("Top 20 RB Projections for 2025")
-print(
-    rb_projection_df[
-        [
-            "player_name",
-            "age",
-            "projected_fantasy_points"
-        ]
-    ]
-    .head(20)
-    .to_string(index=False)
-)
-
-print()
-print("Top 20 TE Projections for 2025")
-print(
-    te_projection_df[
-        [
-            "player_name",
-            "age",
-            "projected_fantasy_points"
-        ]
-    ]
-    .head(20)
-    .to_string(index=False)
-)
-
-print()
-print("Top 20 QB Projections for 2025")
-print(
-    qb_projection_df[
-        [
-            "player_name",
-            "age",
-            "projected_fantasy_points"
-        ]
-    ]
-    .head(20)
-    .to_string(index=False)
-)
 # ============================================================
-# 13. 2024 MODEL ERROR ANALYSIS
+# 15. 2024 MODEL ERROR ANALYSIS
 # ============================================================
 
-def evaluate_position_for_season(pos_name, model_df, feature_columns, xgb_params, prediction_season):
+def evaluate_position_for_season(model_df, feature_columns, xgb_params, prediction_season):
     train_df = model_df[model_df["next_season"] < prediction_season].sort_values("next_season")
     test_df = model_df[model_df["next_season"] == prediction_season]
 
-    X_test = test_df[feature_columns]
-
     models = fit_final_ensemble(train_df, feature_columns, xgb_params)
-    predictions = predict_final_ensemble(models, X_test)
+    predictions = predict_final_ensemble(models, test_df[feature_columns])
 
     comparison = test_df[["player_id", "player_name", "next_fantasy_points"]].copy()
     comparison["predicted"] = predictions
     comparison["error"] = comparison["predicted"] - comparison["next_fantasy_points"]
     comparison["absolute_error"] = comparison["error"].abs()
-
     return comparison
+
 
 comparisons = {
     pos_name: evaluate_position_for_season(
-        pos_name,
         position_dfs[pos_name],
         pos_feature_map[pos_name],
         best_final_params[pos_name],
-        2024,
+        ERROR_ANALYSIS_SEASON,
     )
     for pos_name in position_dfs
 }
 
-# ============================================================
-# 14-16. ERROR TABLES (OVERPREDICTIONS / UNDERPREDICTIONS / LARGEST ABSOLUTE ERROR)
-# ============================================================
 
 def print_error_table(comparisons_by_position, sort_column, ascending, title):
-    print()
-    print("=" * 60)
-    print(title)
-    print("=" * 60)
-
+    print_header(title)
     for pos_name, comparison in comparisons_by_position.items():
         print()
         print(pos_name)
@@ -1048,38 +692,34 @@ def print_error_table(comparisons_by_position, sort_column, ascending, title):
             .head(20)
         )
 
+
 print_error_table(comparisons, "error", ascending=False, title="BIGGEST OVERPREDICTIONS")
 print_error_table(comparisons, "error", ascending=True, title="BIGGEST UNDERPREDICTIONS")
 print_error_table(comparisons, "absolute_error", ascending=False, title="LARGEST ABSOLUTE ERRORS")
 
 # ============================================================
-# 17. FINAL HOLDOUT TEST (run once; do not tune against this)
+# 16. FINAL HOLDOUT TEST (run once; do not tune against this)
 # ============================================================
 
-print()
-print("=" * 60)
-print(f"HOLDOUT TEST: {HOLDOUT_SEASON}")
-print("=" * 60)
+print_header(f"HOLDOUT TEST: {HOLDOUT_SEASON}")
 
 holdout_rows = []
-
 for pos_name, pos_df in position_dfs.items():
     feats = pos_feature_map[pos_name]
     test_df = holdout_dfs[pos_name]
-    models = fit_final_ensemble(pos_df, feats, best_final_params[pos_name])
+    models = final_models[pos_name]  # trained on every season before the holdout
 
     y_test = test_df["next_fantasy_points"]
-    final_pred = predict_final_ensemble(models, test_df[feats])
+    X_test = test_df[feats]
 
     holdout_rows.append({
         "position": pos_name,
         "n_players": len(test_df),
         "baseline_mae": mean_absolute_error(y_test, test_df["previous_fantasy_points"]),
-        "linear_mae": mean_absolute_error(y_test, models["linear"].predict(test_df[feats])),
-        "ridge_mae": mean_absolute_error(y_test, models["ridge"].predict(test_df[feats])),
-        "xgboost_mae": mean_absolute_error(y_test, models["xgb"].predict(test_df[feats])),
-        "final_ensemble_mae": mean_absolute_error(y_test, final_pred),
+        "linear_mae": mean_absolute_error(y_test, models["linear"].predict(X_test)),
+        "ridge_mae": mean_absolute_error(y_test, models["ridge"].predict(X_test)),
+        "xgboost_mae": mean_absolute_error(y_test, models["xgb"].predict(X_test)),
+        "final_ensemble_mae": mean_absolute_error(y_test, predict_final_ensemble(models, X_test)),
     })
 
-holdout_df = pd.DataFrame(holdout_rows)
-print(holdout_df.round(2).to_string(index=False))
+print(pd.DataFrame(holdout_rows).round(2).to_string(index=False))
